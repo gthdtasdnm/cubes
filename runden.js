@@ -25,9 +25,10 @@ export const FARBEN = [
  * Die drei Runden in ihrer festen Reihenfolge. Sie bauen aufeinander auf:
  * erst Tempo, dann Ausdauer, dann Vorsicht.
  *
- * `taktMs` ist der Abstand zwischen zwei Quadraten **desselben** Spielers.
- * Der Server teilt ihn durch die Spielerzahl – so bekommt jeder gleich viele
- * Quadrate, egal ob zu zweit oder zu sechst gespielt wird.
+ * `lebenMs` ist die einzige Stellschraube fürs Tempo. Das Raster ist immer
+ * voll, jede frei werdende Zelle wird sofort neu besetzt – wie schnell es
+ * wimmelt, ergibt sich also aus 25 Zellen geteilt durch die Lebensdauer. Kurz
+ * heißt hektisch, lang heißt bedächtig. Eine Spawn-Rate gibt es nicht mehr.
  */
 export const ARTEN = [
   {
@@ -35,7 +36,6 @@ export const ARTEN = [
     titel: "Antippen",
     kurz: "Triff deine eigenen Quadrate, bevor sie wieder verschwinden.",
     lebenMs: 2200,
-    taktMs: 1000,
     minusAnteil: 0,
   },
   {
@@ -45,15 +45,13 @@ export const ARTEN = [
     // Länger sichtbar als in Runde 1: vier Treffer in 2,2 Sekunden wären
     // niemandes Können, sondern nur eine Frage der Fingerdicke.
     lebenMs: 4200,
-    taktMs: 1700,
     minusAnteil: 0,
   },
   {
     key: "plusminus",
     titel: "Plus und Minus",
-    kurz: "Nur die positiven antippen – die negativen ziehen ab. Sie gehen auch von selbst weg.",
+    kurz: "Nur die positiven antippen. Die negativen sehen genauso aus – erst die Zahl verrät sie.",
     lebenMs: 3000,
-    taktMs: 1150,
     // Knapp unter der Hälfte: bei mehr als der Hälfte lohnt sich Nichtstun,
     // und ein Spiel, in dem Nichtstun die beste Antwort ist, ist keins.
     minusAnteil: 0.4,

@@ -164,7 +164,7 @@ function onMessage(msg) {
     case "feld":
       state.felder = msg;
       renderFelder(msg);
-      renderPunktleiste(msg.punkte);
+      renderPunktleiste(msg);
       break;
 
     case "final":
@@ -444,19 +444,45 @@ function leere(el) {
   el.querySelector(".balken").style.animation = "none";
 }
 
-function beschrifte(el, f) {
-  // Ohne die Rundenart zu kennen: mehr als ein Treffer nötig → Restzahl,
-  // sonst ein Wert ungleich 1 → Punktzahl mit Vorzeichen, sonst nichts.
+/**
+ * Ein Quadrat aus der Nachricht in seine ausgeschriebene Form bringen.
+ *
+ * Der Server lässt weg, was dem Üblichen entspricht – das spart bei 25
+ * Quadraten je Nachricht spürbar Platz. Hier stehen die Vorgaben, und zwar
+ * genau einmal.
+ */
+function feldAus(msg, f) {
+  return {
+    id: f.id,
+    zelle: f.z,
+    besitzer: msg.spieler[f.b],
+    bedarf: f.bedarf ?? 1,
+    rest: f.rest ?? 1,
+    wert: f.wert ?? 1,
+    minus: !!f.minus,
+    ms: f.ms,
+  };
+}
+
+/**
+ * Was im Quadrat steht – entschieden nach der Rundenart, nicht nach dem Wert.
+ *
+ * Der Unterschied ist nicht kosmetisch: die Regel war einmal „Wert 1 zeigt
+ * nichts", und damit stand ein **+1 in Runde 3 ohne Zahl** im Raster. Genau
+ * dort ist die Zahl aber das Einzige, was ein Plus- von einem Minusfeld
+ * unterscheidet.
+ */
+function beschrifte(el, f, art) {
   const zahl = el.querySelector(".zahl");
-  if (f.bedarf > 1) zahl.textContent = String(f.rest);
-  else if (f.minus) zahl.textContent = `−${f.wert}`;
-  else if (f.wert > 1) zahl.textContent = `+${f.wert}`;
+  if (art === "mehrfach") zahl.textContent = String(f.rest);
+  else if (art === "plusminus") zahl.textContent = (f.minus ? "−" : "+") + f.wert;
   else zahl.textContent = "";
 }
 
 function renderFelder(msg) {
   if (!zellen.length) return;
-  const belegt = new Map(msg.felder.map((f) => [f.z, f]));
+  const art = state.runde?.art;
+  const belegt = new Map(msg.felder.map((f) => [f.z, feldAus(msg, f)]));
 
   for (let z = 0; z < zellen.length; z++) {
     const el = zellen[z];
@@ -470,18 +496,19 @@ function renderFelder(msg) {
     if (el.dataset.feld !== String(f.id)) {
       // Neues Quadrat in dieser Zelle.
       el.dataset.feld = String(f.id);
-      el.className = "zelle an" + (f.b === state.you ? " mein" : " fremd") +
+      el.className = "zelle an" +
+        (f.besitzer === state.you ? " mein" : " fremd") +
         (f.minus ? " minus" : "");
-      el.style.setProperty("--farbe", farbeVon(f.b));
-      // Die Restzeit steht in der Nachricht: `endet` ist Serverzeit, `jetzt`
-      // auch. Die Differenz ist unabhängig von der Uhr dieses Geräts.
-      const rest = Math.max(0, f.endet - msg.jetzt);
+      el.style.setProperty("--farbe", farbeVon(f.besitzer));
+      // `ms` ist die Restzeit, die der Server beim Absenden gemessen hat –
+      // unabhängig von der Uhr dieses Geräts. Der Netzweg fehlt darin, das
+      // sind ein paar Millisekunden auf mehrere Sekunden Laufzeit.
       const balken = el.querySelector(".balken");
       balken.style.animation = "none";
       void balken.offsetWidth;
-      balken.style.animation = `schrumpf ${rest}ms linear forwards`;
+      balken.style.animation = `schrumpf ${f.ms}ms linear forwards`;
     }
-    beschrifte(el, f);
+    beschrifte(el, f, art);
   }
 }
 
@@ -584,15 +611,16 @@ function renderPause(r) {
     : "Gleich geht es weiter.";
 }
 
-function renderPunktleiste(punkte) {
+function renderPunktleiste(feldMsg) {
   const r = state.room;
   if (!r) return;
   // Der Punktestand kommt mit jedem Feldzustand mit – sonst müsste für jeden
-  // Treffer der ganze Raumzustand hinterhergeschickt werden.
-  if (punkte) {
+  // Treffer der ganze Raumzustand hinterhergeschickt werden. `punkte` ist
+  // genauso sortiert wie `spieler`.
+  if (feldMsg) {
     for (const p of r.players) {
-      const neu = punkte.find((x) => x.id === p.id);
-      if (neu) p.punkte = neu.punkte;
+      const i = feldMsg.spieler.indexOf(p.id);
+      if (i >= 0) p.punkte = feldMsg.punkte[i];
     }
   }
   const bar = $("punktleiste");
@@ -631,7 +659,10 @@ function renderFinal(msg) {
     li.className = "podest" + (p.id === state.you ? " me" : "") +
       (maxPunkte > 0 && p.punkte === maxPunkte ? " sieg" : "");
     li.style.setProperty("--farbe", p.farbe ?? "#9c8fc2");
-    const titel = `${p.treffer} getroffen · ${p.verpasst} liegen lassen`;
+    // Nur die Treffer. Wie viele Quadrate abgelaufen sind, zählt der Server
+    // zwar mit, aber bei einem vollen Raster kann sie niemand alle treffen –
+    // die Zahl wäre dreistellig und sähe nach Versagen aus, wo keins ist.
+    const titel = `${p.treffer} Quadrate getroffen`;
     li.innerHTML = `
       <span class="podest-punkt"></span>
       <span class="podest-name">${escapeHtml(p.name)}

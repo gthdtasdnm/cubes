@@ -53,9 +53,14 @@ const PAUSE_MS = 4500;
 // merkt.
 const TAKT_MS = 60;
 
-// Hoechstens so viele Quadrate je Spieler gleichzeitig. Ohne die Grenze fuellt
-// sich das Feld bei jemandem, der nicht mitkommt, bis nichts mehr nachwaechst.
-const FELDER_JE_SPIELER = 2;
+// Das Raster ist **immer voll**. Jede Zelle, die frei wird, ist im naechsten
+// Takt wieder besetzt – nach einem Treffer und nach einem Ablauf.
+//
+// Das ist Absicht und der Kern des Spiels: es soll wimmeln. Wer eine Grenze
+// einzieht ("hoechstens zwei Quadrate je Spieler"), bekommt ein ruhiges,
+// uebersichtliches Feld – und damit ein anderes Spiel. Wie schnell es wimmelt,
+// haengt allein an `lebenMs` der Rundenart: 25 Zellen geteilt durch die
+// Lebensdauer ergibt den Durchsatz.
 
 // ---------------------------------------------------------------------------
 // Raeume
@@ -155,13 +160,24 @@ function naechsterBesitzer(cur, anwesend) {
   return id;
 }
 
-function spawn(room, anwesend) {
+/**
+ * Wie lange dieses Quadrat steht.
+ *
+ * Mit Streuung, und beim ersten Fuellen mit sehr breiter: sonst erscheinen zu
+ * Rundenbeginn 25 Quadrate im selben Augenblick und verschwinden im selben
+ * Augenblick wieder. Das Feld pulsierte dann im Gleichtakt, statt zu wimmeln –
+ * und einmal in Reihe gebracht, bliebe es das die ganze Runde.
+ */
+function lebensdauer(art, ersteFuellung) {
+  const [von, bis] = ersteFuellung ? [0.15, 1] : [0.75, 1.25];
+  return Math.round(art.lebenMs * (von + Math.random() * (bis - von)));
+}
+
+function spawn(room, anwesend, ersteFuellung) {
   const cur = room.aktuell;
   if (!cur) return false;
   const art = artFuer(cur.art);
-  if (cur.felder.size >= Math.min(FELDER_JE_SPIELER * anwesend.length, ZELLEN)) {
-    return false;
-  }
+
   const frei = [];
   for (let z = 0; z < ZELLEN; z++) if (!cur.belegt.has(z)) frei.push(z);
   if (!frei.length) return false;
@@ -179,11 +195,22 @@ function spawn(room, anwesend) {
     rest: bedarf,
     wert,
     minus,
-    endet: Date.now() + art.lebenMs,
+    endet: Date.now() + lebensdauer(art, ersteFuellung),
   };
   cur.felder.set(feld.id, feld);
   cur.belegt.add(zelle);
   return true;
+}
+
+/** Jede freie Zelle sofort wieder besetzen. Gibt zurueck, ob sich etwas tat. */
+function fuelleAuf(room, ersteFuellung = false) {
+  const cur = room.aktuell;
+  if (!cur || cur.schritt !== "laeuft") return false;
+  const anwesend = anwesende(room);
+  if (!anwesend.length) return false;
+  let neu = 0;
+  while (spawn(room, anwesend, ersteFuellung)) neu++;
+  return neu > 0;
 }
 
 // ---------------------------------------------------------------------------
@@ -216,8 +243,9 @@ function tick(room) {
   const jetzt = Date.now();
   let geaendert = false;
 
-  // Abgelaufene Quadrate. Ein verpasstes kostet nichts – es zaehlt nur mit,
-  // damit am Ende dasteht, wie viele man hat liegen lassen.
+  // Abgelaufene Quadrate. Ein verpasstes kostet nichts – bei einem vollen
+  // Raster kann niemand alles treffen, das waere keine Leistung, sondern eine
+  // Rechenaufgabe. Es zaehlt nur mit.
   for (const f of [...cur.felder.values()]) {
     if (f.endet <= jetzt) {
       entferne(cur, f);
@@ -229,17 +257,8 @@ function tick(room) {
     }
   }
 
-  const anwesend = anwesende(room);
-  if (anwesend.length) {
-    const takt = artFuer(cur.art).taktMs / anwesend.length;
-    // Nach einer Haenger-Pause nicht alles nachholen: sonst knallen zehn
-    // Quadrate auf einmal ins Feld.
-    if (cur.naechsterSpawn < jetzt - 1000) cur.naechsterSpawn = jetzt;
-    while (cur.naechsterSpawn <= jetzt) {
-      if (spawn(room, anwesend)) geaendert = true;
-      cur.naechsterSpawn += takt;
-    }
-  }
+  // Und sofort wieder auffuellen: das Raster ist nie lueckenhaft.
+  if (fuelleAuf(room)) geaendert = true;
 
   if (jetzt >= cur.endet) return rundeVorbei(room);
   if (geaendert || cur.dirty) pushFelder(room);
@@ -272,33 +291,59 @@ function rundeNachricht(room) {
  * wie die anderen ihre Quadrate wegraeumen, ist der halbe Reiz. Nur *antippen*
  * darf man sie nicht.
  *
- * `jetzt` ist die Serveruhr. Der Client rechnet daraus seinen Versatz aus und
- * laesst die Balken lokal ablaufen, statt auf die naechste Nachricht zu warten.
+ * Diese Nachricht ist die einzige, die oft geht: bis zu sechzehnmal in der
+ * Sekunde, an jeden im Raum. Seit das Raster immer voll ist, stehen 25 Quadrate
+ * darin statt einer Handvoll – gemessen waren das 148 KB/s je Spieler, auf
+ * Mobilfunk neun Megabyte in der Minute. Deshalb drei Sparsamkeiten, die sonst
+ * niemand braeuchte:
+ *
+ *  - **Besitzer als Platznummer.** Spieler-Ids sind UUIDs mit 36 Zeichen.
+ *    25-mal dieselbe Handvoll Ids zu wiederholen kostete allein 900 Byte je
+ *    Nachricht. Jetzt steht die Liste einmal in `spieler`, das Quadrat nennt
+ *    nur den Platz darin. `punkte` ist genauso sortiert.
+ *  - **Restzeit statt Zeitpunkt.** `ms` sind Millisekunden ab jetzt, vier
+ *    Ziffern statt dreizehn. Der Client braucht ohnehin nur die Differenz.
+ *  - **Nur die Abweichung.** `bedarf` ist ausser in Runde 2 immer 1, `minus`
+ *    ausser in Runde 3 immer falsch, `wert` in Runde 1 immer 1. Was dem
+ *    Ueblichen entspricht, steht nicht drin; der Client setzt es selbst ein.
  */
 function feldNachricht(room) {
   const cur = room.aktuell;
+  const spieler = [...room.players.values()];
+  const platz = new Map(spieler.map((p, i) => [p.id, i]));
+  const jetzt = Date.now();
   return {
     t: "feld",
-    jetzt: Date.now(),
-    felder: [...cur.felder.values()].map((f) => ({
-      id: f.id,
-      z: f.zelle,
-      b: f.besitzer,
-      rest: f.rest,
-      bedarf: f.bedarf,
-      wert: f.wert,
-      minus: f.minus,
-      endet: f.endet,
-    })),
-    punkte: [...room.players.values()].map((p) => ({ id: p.id, punkte: p.punkte })),
+    jetzt,
+    spieler: spieler.map((p) => p.id),
+    punkte: spieler.map((p) => p.punkte),
+    felder: [...cur.felder.values()].map((f) => {
+      const e = {
+        id: f.id,
+        z: f.zelle,
+        b: platz.get(f.besitzer) ?? 0,
+        ms: Math.max(0, f.endet - jetzt),
+      };
+      if (f.bedarf > 1) {
+        e.bedarf = f.bedarf;
+        e.rest = f.rest;
+      }
+      if (f.wert !== 1) e.wert = f.wert;
+      if (f.minus) e.minus = true;
+      return e;
+    }),
   };
 }
 
 /**
- * Feldzustand verschicken, hoechstens alle 60 ms. Ein Treffer soll sofort zu
- * sehen sein, aber sechs Leute, die gleichzeitig haemmern, sollen den Raum
- * nicht mit Rundrufen fluten. Was in der Sperrzeit anfaellt, holt der naechste
- * Takt nach – deshalb `dirty`.
+ * Feldzustand verschicken, hoechstens alle 60 ms.
+ *
+ * `sofort` ist die Ausnahme und gehoert **nicht** an den Treffer: vier Leute,
+ * die auf ein volles Raster haemmern, loesen 44 Rundrufe je Sekunde aus statt
+ * 16. Gemessen war das der groessere Teil der Last. Die 60 ms, die ein Treffer
+ * dadurch spaeter zu sehen ist, merkt niemand – der Client zeigt den Druck
+ * ohnehin sofort selbst an. Was in der Sperrzeit anfaellt, holt der naechste
+ * Takt nach; dafuer ist `dirty` da.
  */
 function pushFelder(room, sofort = false) {
   const cur = room.aktuell;
@@ -366,14 +411,15 @@ function naechsteRunde(room) {
     naechsteId: 1,
     reihe: shuffle(anwesende(room).map((p) => p.id)),
     zeiger: 0,
-    // Eine halbe Sekunde Vorlauf: sonst steht das erste Quadrat schon da,
-    // bevor der Bildschirm ueberhaupt umgeschaltet hat.
-    naechsterSpawn: jetzt + 500,
     endet: jetzt + room.settings.dauer * 1000,
     zuletztGesendet: 0,
     dirty: false,
     stand: null,
   };
+
+  // Das Raster steht vom ersten Augenblick an voll da – wer nach der Pause
+  // hinsieht, sieht keine leeren Kaesten, sondern das Gewimmel.
+  fuelleAuf(room, true);
 
   pushRunde(room);
   pushState(room);
@@ -581,7 +627,11 @@ function handle(ws, msg) {
       player.punkte += gewinn;
       player.rundePunkte += gewinn;
       player.treffer++;
-      pushFelder(room, true);
+      // Sofort nachbesetzen, nicht erst im naechsten Takt: sonst blitzt an der
+      // Stelle ein Loch auf, und bei einem Feld, das voll sein soll, sieht
+      // genau das nach Aussetzer aus. Verschickt wird trotzdem gedrosselt.
+      fuelleAuf(room);
+      pushFelder(room);
       break;
     }
 

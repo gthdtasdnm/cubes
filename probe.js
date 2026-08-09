@@ -49,11 +49,34 @@ async function bis(bedingung, was, ms = 6000) {
   throw new Error("Zeitüberschreitung: " + was);
 }
 
-/** Punktestand einer Person aus der letzten Feldnachricht. */
-const punkteVon = (c, id) => c.feld?.punkte.find((p) => p.id === id)?.punkte ?? 0;
+// Die Feldnachricht ist auf Sparsamkeit getrimmt: Besitzer und Punkte stehen
+// als Platznummer in `spieler`, und was dem Üblichen entspricht (ein Treffer,
+// Wert 1, kein Minus), fehlt ganz. Diese drei Helfer schreiben es wieder aus –
+// genau wie der Client, und deshalb prüfen sie nebenbei, dass beide Seiten
+// dieselbe Abmachung meinen.
 
-/** Alle gerade liegenden Quadrate einer Person. */
-const felderVon = (c, id) => (c.feld?.felder ?? []).filter((f) => f.b === id);
+/** Punktestand einer Person aus der letzten Feldnachricht. */
+function punkteVon(c, id) {
+  const i = c.feld?.spieler.indexOf(id) ?? -1;
+  return i >= 0 ? c.feld.punkte[i] : 0;
+}
+
+/** Alle gerade liegenden Quadrate einer Person, ausgeschrieben. */
+function felderVon(c, id) {
+  const msg = c.feld;
+  if (!msg) return [];
+  return msg.felder
+    .filter((f) => msg.spieler[f.b] === id)
+    .map((f) => ({
+      id: f.id,
+      z: f.z,
+      bedarf: f.bedarf ?? 1,
+      rest: f.rest ?? 1,
+      wert: f.wert ?? 1,
+      minus: !!f.minus,
+      ms: f.ms,
+    }));
+}
 
 // --- Erst die Rundenarten, ohne Server --------------------------------------
 
@@ -64,7 +87,7 @@ if (FARBEN.length < 6) throw new Error("Weniger Farben als Plätze");
 for (const a of ARTEN) {
   if (!a.titel || !a.kurz) throw new Error(`${a.key}: Titel oder Kurztext fehlt`);
   if (a.lebenMs < 1000) throw new Error(`${a.key}: unter einer Sekunde ist unfair`);
-  if (a.taktMs <= 0) throw new Error(`${a.key}: Takt muss positiv sein`);
+  if (a.lebenMs > 8000) throw new Error(`${a.key}: so lange steht kein Quadrat`);
 }
 
 // Tausendmal würfeln – die Grenzen müssen halten, sonst steht irgendwann eine
@@ -144,15 +167,35 @@ await bis(() => felderVon(A, A.you).length > 0, "erstes Quadrat für Anna");
   console.log("ok  eigenes Quadrat: ein Punkt, Feld wieder frei");
 }
 
-// Quadrate laufen von allein ab – sonst füllt sich das Feld und nichts wächst nach.
+// Das Raster ist immer voll: keine Zelle bleibt leer, auch nicht kurz nach
+// einem Treffer. Und trotzdem laufen die einzelnen Quadrate ab – geprüft wird
+// beides zusammen, denn genau daraus entsteht das Gewimmel.
 {
+  const zellen = A.room.spalten * A.room.zeilen;
+  if (A.feld.felder.length !== zellen) {
+    throw new Error(`Das Raster ist nicht voll: ${A.feld.felder.length} von ${zellen}`);
+  }
+  const belegt = new Set(A.feld.felder.map((f) => f.z));
+  if (belegt.size !== zellen) throw new Error("Zwei Quadrate liegen auf derselben Zelle");
+  console.log(`ok  alle ${zellen} Zellen belegt, jede genau einmal`);
+
   const vorher = A.feld.felder.map((f) => f.id);
   await bis(
-    () => A.feld.felder.every((f) => !vorher.includes(f.id)) || A.feld.felder.length === 0,
+    () => A.feld.felder.every((f) => !vorher.includes(f.id)),
     "alte Quadrate abgelaufen",
-    8000,
+    9000,
   );
-  console.log("ok  nicht getroffene Quadrate verschwinden von selbst");
+  if (A.feld.felder.length !== zellen) {
+    throw new Error("Nach dem Ablaufen ist das Raster nicht wieder voll");
+  }
+  console.log("ok  nicht getroffene Quadrate verschwinden – und werden sofort ersetzt");
+
+  // Die Ablaufzeiten dürfen nicht im Gleichtakt liegen, sonst leert und füllt
+  // sich das Feld schlagartig, statt zu wimmeln.
+  const enden = A.feld.felder.map((f) => f.ms);
+  const spanne = Math.max(...enden) - Math.min(...enden);
+  if (spanne < 400) throw new Error("Alle Quadrate laufen gleichzeitig ab: " + spanne + " ms");
+  console.log(`ok  Ablaufzeiten gestreut über ${Math.round(spanne)} ms`);
 }
 
 // Die Uhr läuft wirklich.
@@ -288,7 +331,7 @@ await bis(() => felderVon(A, A.you).some((f) => !f.minus), "Plusfeld für Anna",
 C.send({ t: "leave" });
 await bis(() => A.room.players.length === 2, "Cem ist raus");
 await warte(300);
-if (A.feld.felder.some((f) => f.b === C.you)) {
+if (felderVon(A, C.you).length) {
   throw new Error("Cems Quadrate blockieren weiter Zellen");
 }
 console.log("ok  wer geht, lässt keine toten Quadrate stehen");
