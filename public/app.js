@@ -1,0 +1,671 @@
+// Client: Verbindung, Warteraum, Raster, Zwischenstand.
+//
+// Der Spielbildschirm hat eine Eigenheit, die die anderen Spiele nicht haben:
+// er muss flüssig sein. Deshalb zwei Entscheidungen, die hier oben stehen,
+// damit sie niemand versehentlich zurückbaut:
+//
+//  1. Getippt wird auf `pointerdown`, nicht auf `click`. Ein Klick kommt erst
+//     beim Loslassen – in einem Reaktionsspiel sind das geschenkte 80 ms.
+//  2. Der Ablaufbalken ist eine CSS-Animation mit fester Dauer, keine Schleife
+//     in JavaScript. Er wird genau einmal gesetzt, wenn das Quadrat erscheint.
+//     Die Restzeit steht in der Nachricht selbst (`endet` minus `jetzt` des
+//     Servers) – dafür braucht es keinen Uhrenabgleich.
+
+const $ = (id) => document.getElementById(id);
+
+const AVATARS = ["🦊", "🐙", "🦅", "🐺", "🦁", "🐉"];
+const avatarFor = (id) =>
+  AVATARS[[...String(id)].reduce((a, c) => a + c.charCodeAt(0), 0) % AVATARS.length];
+
+const state = {
+  you: null,
+  code: null,
+  room: null,
+  runde: null,
+  felder: null,
+  pendingIntent: null,
+  visibility: "public",
+  dauer: 40,
+  // Serveruhr minus eigene Uhr. Nur für die Rundenuhr im Kopf – die Quadrate
+  // rechnen ohne ihn.
+  versatz: 0,
+  uhrTimer: null,
+};
+
+// ---------------------------------------------------------------------------
+// Verbindung
+// ---------------------------------------------------------------------------
+
+let sock = null;
+let retryIn = 500;
+
+function session() {
+  try {
+    return JSON.parse(sessionStorage.getItem("cubes") ?? "null");
+  } catch {
+    return null;
+  }
+}
+
+function saveSession(data) {
+  try {
+    sessionStorage.setItem("cubes", JSON.stringify(data));
+  } catch { /* Privatmodus – dann eben ohne Wiedereinstieg */ }
+}
+
+function send(msg) {
+  if (sock && sock.readyState === WebSocket.OPEN) sock.send(JSON.stringify(msg));
+}
+
+function connect() {
+  // Muss aus dem Basispfad kommen: das Spiel laeuft in Produktion unter
+  // /cubes/, ein festes "/ws" landet auf der Domainwurzel.
+  const url = new URL("ws", document.baseURI);
+  url.protocol = location.protocol === "https:" ? "wss:" : "ws:";
+  sock = new WebSocket(url);
+
+  sock.onopen = () => {
+    retryIn = 500;
+    setStatus("");
+    const s = session();
+    if (state.pendingIntent) {
+      send(state.pendingIntent);
+      state.pendingIntent = null;
+    } else if (s && s.code && s.token) {
+      send({ t: "join", code: s.code, token: s.token, name: s.name });
+    } else {
+      send({ t: "browse" });
+    }
+  };
+
+  sock.onmessage = (ev) => {
+    let msg;
+    try {
+      msg = JSON.parse(ev.data);
+    } catch {
+      return;
+    }
+    onMessage(msg);
+  };
+
+  sock.onclose = () => {
+    setStatus("Verbindung weg – neuer Versuch …");
+    setTimeout(connect, retryIn);
+    retryIn = Math.min(retryIn * 1.8, 8000);
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Bildschirme
+// ---------------------------------------------------------------------------
+
+function show(name) {
+  for (const s of document.querySelectorAll(".screen")) {
+    s.classList.toggle("active", s.id === `screen-${name}`);
+  }
+  if (name === "home") send({ t: "browse" });
+}
+
+function setStatus(text) {
+  $("status").textContent = text;
+  $("status").classList.toggle("show", !!text);
+}
+
+function toast(text) {
+  const t = $("toast");
+  t.textContent = text;
+  t.classList.add("show");
+  clearTimeout(toast._id);
+  toast._id = setTimeout(() => t.classList.remove("show"), 2600);
+}
+
+function escapeHtml(s) {
+  return String(s).replace(
+    /[&<>"']/g,
+    (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c],
+  );
+}
+
+const farbeVon = (id) =>
+  state.room?.farben?.find((f) => f.id === id)?.farbe ?? "#9c8fc2";
+
+// ---------------------------------------------------------------------------
+// Nachrichten vom Server
+// ---------------------------------------------------------------------------
+
+function onMessage(msg) {
+  switch (msg.t) {
+    case "rooms":
+      renderRooms(msg.rooms);
+      break;
+
+    case "joined":
+      state.you = msg.you;
+      state.code = msg.code;
+      saveSession({ code: msg.code, token: msg.token, name: $("name").value.trim() });
+      location.hash = msg.code;
+      break;
+
+    case "room":
+      state.room = msg;
+      if (msg.phase !== "playing") {
+        state.runde = null;
+        state.felder = null;
+      }
+      renderRoom();
+      break;
+
+    case "runde":
+      state.versatz = msg.jetzt - Date.now();
+      state.runde = msg;
+      renderRunde();
+      break;
+
+    case "feld":
+      state.felder = msg;
+      renderFelder(msg);
+      renderPunktleiste(msg.punkte);
+      break;
+
+    case "final":
+      renderFinal(msg);
+      break;
+
+    case "error":
+      toast(msg.msg);
+      show("home");
+      break;
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Offene Räume
+// ---------------------------------------------------------------------------
+
+function renderRooms(list) {
+  const box = $("roomList");
+  $("roomsCount").textContent = list.length ? `(${list.length})` : "";
+  if (!list.length) {
+    box.innerHTML = `<p class="rooms-empty">Gerade ist kein Raum offen.
+      Eröffne einen – er erscheint dann bei den anderen in der Liste.</p>`;
+    return;
+  }
+  box.innerHTML = list.map((r) => `
+    <button class="roomrow" data-code="${escapeHtml(r.code)}">
+      <span class="roomrow-name">${escapeHtml(r.host)}</span>
+      <span class="roomrow-meta">${r.dauer} s je Runde</span>
+      <span class="roomrow-count">${r.count}/${r.max}</span>
+    </button>`).join("");
+
+  for (const b of box.querySelectorAll(".roomrow")) {
+    b.addEventListener("click", () => joinCode(b.dataset.code));
+  }
+}
+
+// Gemeinsam mit den anderen Spielen: wer bei einem seinen Namen eintippt,
+// findet ihn beim nächsten schon vor.
+const NAME_KEY = "spiele_name";
+
+function meinName() {
+  return $("name").value.trim();
+}
+
+function joinCode(code) {
+  try {
+    localStorage.setItem(NAME_KEY, meinName());
+  } catch { /* egal */ }
+  state.pendingIntent = { t: "join", code, name: meinName() };
+  if (sock?.readyState === WebSocket.OPEN) {
+    send(state.pendingIntent);
+    state.pendingIntent = null;
+  }
+}
+
+function verlassen() {
+  send({ t: "leave" });
+  saveSession(null);
+  state.room = null;
+  state.runde = null;
+  state.felder = null;
+  state.you = null;
+  location.hash = "";
+  show("home");
+}
+
+// ---------------------------------------------------------------------------
+// Startseite
+// ---------------------------------------------------------------------------
+
+for (const b of document.querySelectorAll("[data-dauer]")) {
+  b.addEventListener("click", () => {
+    state.dauer = Number(b.dataset.dauer);
+    for (const x of document.querySelectorAll("[data-dauer]")) {
+      x.classList.toggle("sel", x === b);
+    }
+  });
+}
+
+for (const b of document.querySelectorAll("[data-vis]")) {
+  b.addEventListener("click", () => {
+    state.visibility = b.dataset.vis;
+    for (const x of document.querySelectorAll("[data-vis]")) {
+      x.classList.toggle("sel", x === b);
+    }
+  });
+}
+
+$("createBtn").addEventListener("click", () => {
+  try {
+    localStorage.setItem(NAME_KEY, meinName());
+  } catch { /* egal */ }
+  state.pendingIntent = {
+    t: "create",
+    name: meinName(),
+    isPublic: state.visibility === "public",
+    dauer: state.dauer,
+  };
+  if (sock?.readyState === WebSocket.OPEN) {
+    send(state.pendingIntent);
+    state.pendingIntent = null;
+  }
+});
+
+$("joinBtn").addEventListener("click", () => {
+  const code = $("codeInput").value.toUpperCase().trim();
+  if (code.length < 3) return toast("Bitte den vierstelligen Code eingeben");
+  joinCode(code);
+});
+
+$("codeInput").addEventListener("keydown", (e) => {
+  if (e.key === "Enter") $("joinBtn").click();
+});
+
+$("helpBtn").addEventListener("click", () => { $("help").hidden = false; });
+$("helpClose").addEventListener("click", () => { $("help").hidden = true; });
+
+// ---------------------------------------------------------------------------
+// Warteraum
+// ---------------------------------------------------------------------------
+
+function renderRoom() {
+  const r = state.room;
+  if (!r) return;
+
+  if (r.phase === "final") return;  // das Endbild steht schon
+  if (r.phase === "playing") {
+    renderPunktleiste();
+    return;                         // den Spielbildschirm zeichnet renderRunde()
+  }
+
+  show("lobby");
+  stoppeUhr();
+
+  $("roomCode").textContent = r.code;
+  const da = r.players.filter((p) => p.connected).length;
+  $("lobbyCount").textContent = `${da}/${r.maxPlayers}`;
+  $("roomVis").textContent =
+    (r.isPublic ? "Öffentlich – steht in der Liste" : "Privat – nur mit Code") +
+    ` · ${r.gesamtRunden} Runden à ${r.settings.dauer} s`;
+
+  const list = $("playerList");
+  list.textContent = "";
+  const plaetze = Math.max(r.players.length + 1, 4);
+  for (let i = 0; i < Math.min(plaetze, r.maxPlayers); i++) {
+    const p = r.players[i];
+    const card = document.createElement("div");
+    card.className = "seat" + (p ? "" : " empty") +
+      (p?.ready ? " ready" : "") + (p && !p.connected ? " off" : "");
+    if (!p) {
+      card.innerHTML =
+        `<div class="av">🪑</div><div class="nm">frei</div><div class="st">wartet</div>`;
+    } else {
+      // Der Farbtupfer ist keine Zierde: im Spiel erkennt man seine Quadrate
+      // nur an ihr, und wer sie hier zum ersten Mal sieht, sucht später nicht.
+      card.style.setProperty("--farbe", farbeVon(p.id));
+      card.innerHTML = `
+        <div class="av">${avatarFor(p.id)}</div>
+        <div class="nm">${escapeHtml(p.name)}${p.id === state.you ? " (du)" : ""}</div>
+        <div class="st">${
+        !p.connected ? "weg" : p.host ? "startet" : p.ready ? "✓ bereit" : "wartet"
+      }</div>
+        ${p.host ? '<div class="host">HOST</div>' : ""}`;
+      card.classList.add("bunt");
+    }
+    list.append(card);
+  }
+
+  const isHost = r.hostId === state.you;
+  const me = r.players.find((p) => p.id === state.you);
+  $("hostControls").hidden = !isHost;
+  $("guestControls").hidden = isHost;
+
+  for (const b of document.querySelectorAll("[data-lobbydauer]")) {
+    b.classList.toggle("sel", Number(b.dataset.lobbydauer) === r.settings.dauer);
+  }
+  for (const b of document.querySelectorAll("[data-durchgaenge]")) {
+    b.classList.toggle("sel", Number(b.dataset.durchgaenge) === r.settings.durchgaenge);
+  }
+  for (const b of document.querySelectorAll("[data-lobbyvis]")) {
+    b.classList.toggle("sel", (b.dataset.lobbyvis === "public") === r.isPublic);
+  }
+
+  const here = r.players.filter((p) => p.connected);
+  const others = here.filter((p) => p.id !== r.hostId);
+  const allReady = others.every((p) => p.ready);
+  $("startBtn").disabled = here.length < r.minPlayers || !allReady;
+  $("startHint").textContent = here.length < r.minPlayers
+    ? "Zu zweit geht es los – allein hat das Feld keinen Gegner."
+    : allReady
+    ? "Alle bereit!"
+    : "Warten auf die anderen …";
+
+  $("readyBtn").textContent = me?.ready ? "Doch nicht bereit" : "Bereit!";
+  $("readyBtn").classList.toggle("on", !!me?.ready);
+}
+
+$("readyBtn").addEventListener("click", () => {
+  const me = state.room?.players.find((p) => p.id === state.you);
+  send({ t: "ready", value: !me?.ready });
+});
+
+$("startBtn").addEventListener("click", () => send({ t: "start" }));
+$("leaveBtn").addEventListener("click", verlassen);
+
+for (const b of document.querySelectorAll("[data-lobbydauer]")) {
+  b.addEventListener("click", () => send({ t: "settings", dauer: Number(b.dataset.lobbydauer) }));
+}
+for (const b of document.querySelectorAll("[data-durchgaenge]")) {
+  b.addEventListener("click", () =>
+    send({ t: "settings", durchgaenge: Number(b.dataset.durchgaenge) })
+  );
+}
+for (const b of document.querySelectorAll("[data-lobbyvis]")) {
+  b.addEventListener("click", () =>
+    send({ t: "settings", isPublic: b.dataset.lobbyvis === "public" })
+  );
+}
+
+$("copyBtn").addEventListener("click", async () => {
+  const link = location.origin + location.pathname + "#" + (state.code ?? "");
+  try {
+    await navigator.clipboard.writeText(link);
+    toast("Link kopiert");
+  } catch {
+    // Ohne Zwischenablage (http, altes Handy) bleibt nur Vorlesen.
+    toast(link);
+  }
+});
+
+// ---------------------------------------------------------------------------
+// Das Raster
+// ---------------------------------------------------------------------------
+
+/** Die Zellen werden einmal angelegt und danach nur noch umgefärbt. */
+let zellen = [];
+
+function baueRaster(spalten, zeilen) {
+  const raster = $("raster");
+  if (zellen.length === spalten * zeilen) return;
+  raster.style.setProperty("--spalten", String(spalten));
+  raster.textContent = "";
+  zellen = [];
+  for (let z = 0; z < spalten * zeilen; z++) {
+    const el = document.createElement("button");
+    el.className = "zelle";
+    el.type = "button";
+    el.dataset.zelle = String(z);
+    el.innerHTML = `<span class="zahl"></span><span class="balken"></span>`;
+    // pointerdown, nicht click: siehe Kopf der Datei.
+    el.addEventListener("pointerdown", (ev) => {
+      ev.preventDefault();
+      tippe(el);
+    });
+    raster.append(el);
+    zellen.push(el);
+  }
+}
+
+function tippe(el) {
+  const id = el.dataset.feld;
+  if (!id || !el.classList.contains("mein")) return;
+  send({ t: "tipp", feld: Number(id) });
+  // Sofortige Rückmeldung, ohne auf den Server zu warten. Punkte vergibt sie
+  // nicht – nur das Gefühl, dass der Finger angekommen ist.
+  el.classList.remove("gedrueckt");
+  void el.offsetWidth;              // Animation neu starten
+  el.classList.add("gedrueckt");
+}
+
+function leere(el) {
+  delete el.dataset.feld;
+  el.className = "zelle";
+  el.style.removeProperty("--farbe");
+  el.querySelector(".zahl").textContent = "";
+  el.querySelector(".balken").style.animation = "none";
+}
+
+function beschrifte(el, f) {
+  // Ohne die Rundenart zu kennen: mehr als ein Treffer nötig → Restzahl,
+  // sonst ein Wert ungleich 1 → Punktzahl mit Vorzeichen, sonst nichts.
+  const zahl = el.querySelector(".zahl");
+  if (f.bedarf > 1) zahl.textContent = String(f.rest);
+  else if (f.minus) zahl.textContent = `−${f.wert}`;
+  else if (f.wert > 1) zahl.textContent = `+${f.wert}`;
+  else zahl.textContent = "";
+}
+
+function renderFelder(msg) {
+  if (!zellen.length) return;
+  const belegt = new Map(msg.felder.map((f) => [f.z, f]));
+
+  for (let z = 0; z < zellen.length; z++) {
+    const el = zellen[z];
+    const f = belegt.get(z);
+
+    if (!f) {
+      if (el.dataset.feld) leere(el);
+      continue;
+    }
+
+    if (el.dataset.feld !== String(f.id)) {
+      // Neues Quadrat in dieser Zelle.
+      el.dataset.feld = String(f.id);
+      el.className = "zelle an" + (f.b === state.you ? " mein" : " fremd") +
+        (f.minus ? " minus" : "");
+      el.style.setProperty("--farbe", farbeVon(f.b));
+      // Die Restzeit steht in der Nachricht: `endet` ist Serverzeit, `jetzt`
+      // auch. Die Differenz ist unabhängig von der Uhr dieses Geräts.
+      const rest = Math.max(0, f.endet - msg.jetzt);
+      const balken = el.querySelector(".balken");
+      balken.style.animation = "none";
+      void balken.offsetWidth;
+      balken.style.animation = `schrumpf ${rest}ms linear forwards`;
+    }
+    beschrifte(el, f);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Spielbildschirm
+// ---------------------------------------------------------------------------
+
+function knopf(label, cls, fn) {
+  const b = document.createElement("button");
+  b.className = "btn " + cls;
+  b.textContent = label;
+  b.addEventListener("click", fn);
+  return b;
+}
+
+function stoppeUhr() {
+  if (state.uhrTimer) {
+    clearInterval(state.uhrTimer);
+    state.uhrTimer = null;
+  }
+}
+
+function starteUhr() {
+  stoppeUhr();
+  zeigeUhr();
+  state.uhrTimer = setInterval(zeigeUhr, 250);
+}
+
+function zeigeUhr() {
+  const r = state.runde;
+  if (!r) return;
+  const rest = Math.max(0, r.endet - (Date.now() + state.versatz));
+  const s = Math.ceil(rest / 1000);
+  $("uhr").textContent = `${s} s`;
+  $("uhr").classList.toggle("knapp", s <= 5);
+}
+
+function renderRunde() {
+  const r = state.runde;
+  if (!r || state.room?.phase !== "playing") return;
+  show("game");
+
+  const isHost = state.room.hostId === state.you;
+  baueRaster(state.room.spalten, state.room.zeilen);
+
+  $("rundeNo").textContent = String(r.n);
+  $("rundeTotal").textContent = r.total ? ` / ${r.total}` : "";
+  $("artTag").textContent = r.titel;
+  $("artKurz").textContent = r.kurz;
+  $("endeBtn").hidden = !isHost;
+
+  const laeuft = r.schritt === "laeuft";
+  $("raster").hidden = !laeuft;
+  $("pause").hidden = laeuft;
+  $("uhr").hidden = !laeuft;
+
+  if (laeuft) {
+    starteUhr();
+  } else {
+    stoppeUhr();
+    for (const el of zellen) leere(el);
+    renderPause(r);
+  }
+
+  // --- Knöpfe --------------------------------------------------------------
+  const box = $("aktionen");
+  box.textContent = "";
+  if (isHost && laeuft) {
+    box.append(knopf("Runde beenden", "ghost sm", () => send({ t: "ueberspringen" })));
+  }
+  if (isHost && !laeuft) {
+    box.append(knopf("Weiter", "primary", () => send({ t: "weiter" })));
+  }
+
+  renderPunktleiste();
+}
+
+function renderPause(r) {
+  const letzte = r.n >= r.total;
+  $("pauseTitel").textContent = letzte
+    ? "Letzte Runde vorbei"
+    : `Runde ${r.n} vorbei`;
+
+  const ol = $("pauseStand");
+  ol.textContent = "";
+  for (const e of r.stand ?? []) {
+    const li = document.createElement("li");
+    li.className = "stand-zeile" + (e.id === state.you ? " ich" : "");
+    li.style.setProperty("--farbe", e.farbe ?? "#9c8fc2");
+    li.innerHTML = `
+      <span class="stand-punkt"></span>
+      <span class="stand-name">${escapeHtml(e.name)}</span>
+      <span class="stand-runde">${e.runde >= 0 ? "+" : ""}${e.runde}</span>
+      <span class="stand-gesamt">${e.punkte}</span>`;
+    ol.append(li);
+  }
+
+  $("pauseHint").textContent = letzte
+    ? "Gleich kommt der Endstand."
+    : "Gleich geht es weiter.";
+}
+
+function renderPunktleiste(punkte) {
+  const r = state.room;
+  if (!r) return;
+  // Der Punktestand kommt mit jedem Feldzustand mit – sonst müsste für jeden
+  // Treffer der ganze Raumzustand hinterhergeschickt werden.
+  if (punkte) {
+    for (const p of r.players) {
+      const neu = punkte.find((x) => x.id === p.id);
+      if (neu) p.punkte = neu.punkte;
+    }
+  }
+  const bar = $("punktleiste");
+  bar.textContent = "";
+  const sorted = r.players.slice().sort((a, b) => b.punkte - a.punkte);
+  for (const p of sorted) {
+    const chip = document.createElement("div");
+    chip.className = "chip" + (p.id === state.you ? " me" : "") +
+      (p.connected ? "" : " gone");
+    chip.style.setProperty("--farbe", farbeVon(p.id));
+    chip.innerHTML = `
+      <span class="chip-punkt"></span>
+      <span class="chip-name">${escapeHtml(p.name)}</span>
+      <span class="chip-zahl">${p.punkte}</span>`;
+    bar.append(chip);
+  }
+}
+
+$("endeBtn").addEventListener("click", () => send({ t: "ende" }));
+
+// ---------------------------------------------------------------------------
+// Endstand
+// ---------------------------------------------------------------------------
+
+function renderFinal(msg) {
+  show("final");
+  stoppeUhr();
+  const t = msg.tabelle;
+  $("finalSub").textContent = `${msg.runden} Runde${msg.runden === 1 ? "" : "n"} gespielt`;
+
+  const ol = $("podium");
+  ol.textContent = "";
+  const maxPunkte = Math.max(...t.map((p) => p.punkte), 0);
+  for (const p of t) {
+    const li = document.createElement("li");
+    li.className = "podest" + (p.id === state.you ? " me" : "") +
+      (maxPunkte > 0 && p.punkte === maxPunkte ? " sieg" : "");
+    li.style.setProperty("--farbe", p.farbe ?? "#9c8fc2");
+    const titel = `${p.treffer} getroffen · ${p.verpasst} liegen lassen`;
+    li.innerHTML = `
+      <span class="podest-punkt"></span>
+      <span class="podest-name">${escapeHtml(p.name)}
+        <small>${escapeHtml(titel)}</small></span>
+      <span class="podest-zahl">${p.punkte}<small>Punkte</small></span>`;
+    ol.append(li);
+  }
+
+  const isHost = state.room?.hostId === state.you;
+  $("againBtn").hidden = !isHost;
+  $("againHint").textContent = isHost
+    ? "Zurück in den Warteraum – dort könnt ihr die Rundendauer umstellen."
+    : "Der Host holt alle zurück in den Warteraum.";
+}
+
+$("againBtn").addEventListener("click", () => send({ t: "again" }));
+
+// ---------------------------------------------------------------------------
+// Start
+// ---------------------------------------------------------------------------
+
+try {
+  const gemerkt = localStorage.getItem(NAME_KEY);
+  if (gemerkt) $("name").value = gemerkt;
+} catch { /* egal */ }
+
+// Geteilter Link mit #CODE: Code eintragen und – wenn der Name schon feststeht –
+// direkt beitreten.
+const hash = location.hash.replace("#", "").toUpperCase().trim();
+if (hash.length >= 3 && hash.length <= 5) {
+  $("codeInput").value = hash;
+  if (!session()?.token && $("name").value.trim()) {
+    state.pendingIntent = { t: "join", code: hash, name: meinName() };
+  }
+}
+
+connect();
