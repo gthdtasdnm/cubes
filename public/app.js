@@ -11,6 +11,13 @@
 //     Die Restzeit steht in der Nachricht selbst (`endet` minus `jetzt` des
 //     Servers) – dafür braucht es keinen Uhrenabgleich.
 
+import { starteSprache, t, uebersetze } from "./sprache.js";
+import { WOERTER } from "./texte.js";
+
+// Vor allem, was zeichnet: der Warteraum soll gleich in der richtigen
+// Sprache dastehen. Deutsch steht im HTML und in den Aufrufen hier.
+starteSprache(WOERTER);
+
 const $ = (id) => document.getElementById(id);
 
 const AVATARS = ["🦊", "🐙", "🦅", "🐺", "🦁", "🐉"];
@@ -139,7 +146,7 @@ function connect() {
   };
 
   sock.onclose = () => {
-    setStatus("Verbindung weg – neuer Versuch …");
+    setStatus(t("c.weg", {}, "Verbindung weg – neuer Versuch …"));
     setTimeout(connect, retryIn);
     retryIn = Math.min(retryIn * 1.8, 8000);
   };
@@ -243,8 +250,9 @@ function renderRooms(list) {
   const box = $("roomList");
   $("roomsCount").textContent = list.length ? `(${list.length})` : "";
   if (!list.length) {
-    box.innerHTML = `<p class="rooms-empty">Gerade ist kein Raum offen.
-      Eröffne einen – er erscheint dann bei den anderen in der Liste.</p>`;
+    box.innerHTML = `<p class="rooms-empty">${
+      t("c.keinRaum", {}, "Gerade ist kein Raum offen. Eröffne einen – er erscheint dann bei den anderen in der Liste.")
+    }</p>`;
     return;
   }
   box.innerHTML = list.map((r) => `
@@ -329,7 +337,7 @@ $("createBtn").addEventListener("click", () => {
 
 $("joinBtn").addEventListener("click", () => {
   const code = $("codeInput").value.toUpperCase().trim();
-  if (code.length < 3) return toast("Bitte den vierstelligen Code eingeben");
+  if (code.length < 3) return toast(t("c.codeBitte", {}, "Bitte den vierstelligen Code eingeben"));
   joinCode(code);
 });
 
@@ -361,7 +369,9 @@ function renderRoom() {
   const da = r.players.filter((p) => p.connected).length;
   $("lobbyCount").textContent = `${da}/${r.maxPlayers}`;
   $("roomVis").textContent =
-    (r.isPublic ? "Öffentlich – steht in der Liste" : "Privat – nur mit Code") +
+    (r.isPublic
+      ? t("c.oeffentlich", {}, "Öffentlich – steht in der Liste")
+      : t("c.privat", {}, "Privat – nur mit Code")) +
     ` · ${r.gesamtRunden} Runden à ${r.settings.dauer} s`;
 
   const list = $("playerList");
@@ -374,18 +384,25 @@ function renderRoom() {
       (p?.ready ? " ready" : "") + (p && !p.connected ? " off" : "");
     if (!p) {
       card.innerHTML =
-        `<div class="av">🪑</div><div class="nm">frei</div><div class="st">wartet</div>`;
+        `<div class="av">🪑</div><div class="nm">${t("c.frei", {}, "frei")}</div>` +
+        `<div class="st">${t("c.wartet", {}, "wartet")}</div>`;
     } else {
       // Der Farbtupfer ist keine Zierde: im Spiel erkennt man seine Quadrate
       // nur an ihr, und wer sie hier zum ersten Mal sieht, sucht später nicht.
       card.style.setProperty("--farbe", farbeVon(p.id));
       card.innerHTML = `
         <div class="av">${avatarFor(p.id)}</div>
-        <div class="nm">${escapeHtml(p.name)}${p.id === state.you ? " (du)" : ""}</div>
+        <div class="nm">${escapeHtml(p.name)}${p.id === state.you ? t("c.du", {}, " (du)") : ""}</div>
         <div class="st">${
-        !p.connected ? "weg" : p.host ? "startet" : p.ready ? "✓ bereit" : "wartet"
+        !p.connected
+          ? t("cubes.weg", {}, "weg")
+          : p.host
+          ? t("cubes.startet", {}, "startet")
+          : p.ready
+          ? t("cubes.bereit", {}, "✓ bereit")
+          : t("c.wartet", {}, "wartet")
       }</div>
-        ${p.host ? '<div class="host">HOST</div>' : ""}`;
+        ${p.host ? `<div class="host">${t("c.host", {}, "HOST")}</div>` : ""}`;
       card.classList.add("bunt");
     }
     list.append(card);
@@ -411,12 +428,14 @@ function renderRoom() {
   const allReady = others.every((p) => p.ready);
   $("startBtn").disabled = here.length < r.minPlayers || !allReady;
   $("startHint").textContent = here.length < r.minPlayers
-    ? "Zu zweit geht es los – allein hat das Feld keinen Gegner."
+    ? t("cubes.zuZweit", {}, "Zu zweit geht es los – allein hat das Feld keinen Gegner.")
     : allReady
-    ? "Alle bereit!"
-    : "Warten auf die anderen …";
+    ? t("c.alleBereit", {}, "Alle bereit!")
+    : t("cubes.warten", {}, "Warten auf die anderen …");
 
-  $("readyBtn").textContent = me?.ready ? "Doch nicht bereit" : "Bereit!";
+  $("readyBtn").textContent = me?.ready
+    ? t("cubes.dochNicht", {}, "Doch nicht bereit")
+    : t("schale.bereitKnopf", {}, "Bereit!");
   $("readyBtn").classList.toggle("on", !!me?.ready);
 }
 
@@ -451,7 +470,7 @@ $("copyBtn").addEventListener("click", async () => {
   const link = location.origin + location.pathname + "#" + (state.code ?? "");
   try {
     await navigator.clipboard.writeText(link);
-    toast("Link kopiert");
+    toast(t("schale.kopiert", {}, "Link kopiert"));
   } catch {
     // Ohne Zwischenablage (http, altes Handy) bleibt nur Vorlesen.
     toast(link);
@@ -642,7 +661,7 @@ function renderRunde() {
     box.append(knopf("Runde beenden", "ghost sm", () => send({ t: "ueberspringen" })));
   }
   if (isHost && !laeuft) {
-    box.append(knopf("Weiter", "primary", () => send({ t: "weiter" })));
+    box.append(knopf(t("cubes.weiter", {}, "Weiter"), "primary", () => send({ t: "weiter" })));
   }
 
   renderPunktleiste();
@@ -651,8 +670,8 @@ function renderRunde() {
 function renderPause(r) {
   const letzte = r.n >= r.total;
   $("pauseTitel").textContent = letzte
-    ? "Letzte Runde vorbei"
-    : `Runde ${r.n} vorbei`;
+    ? t("cubes.letzteVorbei", {}, "Letzte Runde vorbei")
+    : t("cubes.rundeVorbei", { n: r.n }, `Runde ${r.n} vorbei`);
 
   const ol = $("pauseStand");
   ol.textContent = "";
@@ -669,8 +688,8 @@ function renderPause(r) {
   }
 
   $("pauseHint").textContent = letzte
-    ? "Gleich kommt der Endstand."
-    : "Gleich geht es weiter.";
+    ? t("cubes.gleichEndstand", {}, "Gleich kommt der Endstand.")
+    : t("cubes.gleichWeiter", {}, "Gleich geht es weiter.");
 }
 
 function renderPunktleiste(feldMsg) {
@@ -711,7 +730,11 @@ function renderFinal(msg) {
   show("final");
   stoppeUhr();
   const t = msg.tabelle;
-  $("finalSub").textContent = `${msg.runden} Runde${msg.runden === 1 ? "" : "n"} gespielt`;
+  $("finalSub").textContent = t(
+    "cubes.rundenGespielt",
+    { n: msg.runden },
+    `${msg.runden} Runde${msg.runden === 1 ? "" : "n"} gespielt`,
+  );
 
   const ol = $("podium");
   ol.textContent = "";
@@ -729,15 +752,15 @@ function renderFinal(msg) {
       <span class="podest-punkt"></span>
       <span class="podest-name">${escapeHtml(p.name)}
         <small>${escapeHtml(titel)}</small></span>
-      <span class="podest-zahl">${p.punkte}<small>Punkte</small></span>`;
+      <span class="podest-zahl">${p.punkte}<small>${t("cubes.punkte", {}, "Punkte")}</small></span>`;
     ol.append(li);
   }
 
   const isHost = state.room?.hostId === state.you;
   $("againBtn").hidden = !isHost;
   $("againHint").textContent = isHost
-    ? "Zurück in den Warteraum – dort könnt ihr die Rundendauer umstellen."
-    : "Der Host holt alle zurück in den Warteraum.";
+    ? t("cubes.zurueckWarteraum", {}, "Zurück in den Warteraum – dort könnt ihr die Rundendauer umstellen.")
+    : t("schale.zurueckWarteraum", {}, "Der Host holt alle zurück in den Warteraum.");
 }
 
 $("againBtn").addEventListener("click", () => send({ t: "again" }));
